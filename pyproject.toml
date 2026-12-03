@@ -7,12 +7,13 @@ source = "vcs"
 
 [project]
 name = "edl-credential-rotation"
-description = "Add your description here"
+description = "AWS CDK construct caching NASA Earthdata DAAC S3 credentials"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "aws-cdk-lib>=2,<3",
     "constructs>=10.4.2",
+    "earthaccess-auth>=0.4,<0.5",
 ]
 dynamic = ["version"]
 
@@ -21,7 +22,6 @@ dev = [
     "aws-lambda-typing>=2.20.0",
     "boto3>=1.38.36",
     "moto>=5.1.5",
-    "pydantic-settings>=2",
     "pytest>=8.4.0",
     "pytest-cov>=6.2.1",
     "responses>=0.25.7",
@@ -30,17 +30,13 @@ dev = [
     "types-requests>=2.31.0.6",
 ]
 lambda = [
-    "requests>=2,<3",
+    "earthaccess-auth>=0.4,<0.5",
 ]
 
 [tool.uv]
 package = true
 
-[tool.ty.environment]
-extra-paths = ["cdk"]
-
 [tool.pytest.ini_options]
 testpaths = [
     "tests",
-    "lambdas/tests",
 ]
