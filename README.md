@@ -1,54 +1,21 @@
 # edl-credential-rotation
 
-AWS CDK tooling for automatically refreshing Earthdata Login temporary S3 credentials
-([DAAC /s3credentials](https://nasa.github.io/cumulus-distribution-api/#temporary-s3-credentials)).
+AWS CDK construct for caching NASA Earthdata Login temporary S3 credentials
+([DAAC /s3credentials](https://nasa.github.io/cumulus-distribution-api/#temporary-s3-credentials))
+for any DAAC known to [earthaccess-auth](https://github.com/earthaccess-dev/earthaccess-auth).
 
-Two approaches are provided:
+The `EarthdataCredentialCache` construct deploys:
 
-1. **Standalone CDK app** (`cdk/app.py`) — deploys a scheduler that writes fresh credentials
-   directly into a target Lambda's environment variables.
-2. **`EarthdataCredentialCache` construct** — a reusable CDK construct that caches credentials
-   in SSM Parameter Store so multiple services can share them without each independently calling
-   the DAAC credentials endpoint.
+- a **rotator** Lambda that logs in to Earthdata Login on a schedule and stores fresh S3
+  credentials for each configured DAAC in its own SSM Parameter Store parameter, and
+- a **broker** Lambda that returns one DAAC's credentials per invocation, cached in memory.
+
+Many services can share the credentials without each calling the DAAC credentials endpoint
+(avoiding thundering-herd problems). The broker is the stable interface for consumers;
+services that need the credentials at startup only (e.g. ECS/Batch secret injection) can read
+the parameters directly.
 
 ## Usage
-
-### Standalone CDK app
-
-The standalone app (`cdk/app.py`) is a self-contained deployment that rotates credentials into
-a target Lambda's environment variables every 30 minutes.
-
-#### Environment settings
-
-```
-$ export STACKNAME=<Name of your stack>
-$ export PROJECT=<The project name for resource cost tracking>
-$ export LAMBDA=<The ARN of the Lambda that will receive new S3 credentials>
-$ export USERNAME=<A valid Earthdata Login username>
-$ export PASSWORD=<A valid Earthdata Login password>
-```
-
-#### CDK commands
-
-```bash
-# Preview the CloudFormation template
-$ cdk synth
-
-# Show a diff against the current deployment
-$ cdk diff
-
-# Deploy
-$ cdk deploy
-```
-
-### EarthdataCredentialCache construct
-
-The `EarthdataCredentialCache` construct is a reusable CDK construct for inclusion in your
-own CDK application. It addresses the thundering-herd problem that arises when many services
-independently call the DAAC credentials endpoint: instead, a single Lambda refreshes the
-credentials on a schedule and stores them in SSM Parameter Store for any service to read.
-
-See `examples/app.py` for a minimal CDK application using the construct.
 
 ```python
 from edl_credential_rotation import EarthdataCredentialCache
@@ -56,10 +23,35 @@ from edl_credential_rotation import EarthdataCredentialCache
 class MyStack(Stack):
     def __init__(self, scope, id, **kwargs):
         super().__init__(scope, id, **kwargs)
-        self.edl_cache = EarthdataCredentialCache(self, "EdlCache")
-        # Allow a consumer to read the cached S3 credentials
-        self.edl_cache.grant_read(my_function)
+        self.edl_cache = EarthdataCredentialCache(
+            self,
+            "EdlCache",
+            # Optional, defaults to every DAAC with an /s3credentials endpoint
+            daacs=["LPDAAC", "PODAAC"],
+        )
+        # Allow a service to invoke the broker Lambda
+        self.edl_cache.grant_invoke(my_function)
+        # Allow a service to read a DAAC's parameter directly
+        self.edl_cache.grant_read(my_batch_job_role, daacs=["LPDAAC"])
 ```
+
+See `examples/app.py` for a minimal CDK application using the construct. `cdk.json` points
+at it, so `STACK_NAME=<name> cdk deploy` deploys the example stack.
+
+DAACs are named by their short name (e.g. `LPDAAC`) or a cloud provider code (e.g. `LPCLOUD`),
+case-insensitively. Both resolve to the DAAC short name, which is used in parameter names and
+broker responses.
+
+### Earthdata Login account
+
+The rotator logs in with an Earthdata Login username and password. For each configured DAAC,
+that account must have accepted the DAAC's EULA and authorized its application in Earthdata
+Login. Otherwise the DAAC rejects the credentials request: the rotator logs a warning naming
+the DAAC (the run still succeeds and other DAACs are refreshed), and the broker raises
+`CredentialsUnavailableError` for that DAAC. Any other failure, such as a rejected login or an
+unreachable DAAC, fails the rotator invocation.
+
+### SSM parameters
 
 CloudFormation cannot create `SecureString` parameters, so the construct references
 parameters by name rather than creating them (prefix defaults to `/<stack name>/<construct id>`,
@@ -74,21 +66,116 @@ configurable via `parameter_prefix`):
     --value '{"USERNAME": "<username>", "PASSWORD": "<password>"}'
   ```
 
-- `<prefix>/edl-s3-credentials` - written by the rotator Lambda as a `SecureString` containing
-  JSON with `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, and `EXPIRATION` keys. It is
-  created on the first run and is **not** deleted when the stack is destroyed.
+- `<prefix>/s3-credentials/<DAAC>` - written by the rotator Lambda as a `SecureString` containing
+  JSON with `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, and `EXPIRATION` (ISO 8601
+  with UTC offset) keys. It is created on the first run and is **not** deleted when the stack is
+  destroyed. `EarthdataCredentialCache.parameter_name("<DAAC>")` returns its name.
 
-Both parameters are encrypted with the AWS managed `aws/ssm` KMS key.
+All parameters are encrypted with the AWS managed `aws/ssm` KMS key. Credentials are valid for
+1 hour and are refreshed every 30 minutes by default (`rotation_frequency_minutes`).
+
+### Broker Lambda
+
+Invoke the broker (`EarthdataCredentialCache.s3_credentials_broker`) with a payload naming one
+DAAC:
+
+```json
+{"daac": "LPDAAC"}
+```
+
+It responds with that DAAC's credentials, using the same keys as the SSM parameter:
+
+```json
+{
+  "daac": "LPDAAC",
+  "credentials": {
+    "ACCESS_KEY_ID": "...",
+    "SECRET_ACCESS_KEY": "...",
+    "SESSION_TOKEN": "...",
+    "EXPIRATION": "2026-12-03T18:00:00+00:00"
+  }
+}
+```
+
+Errors are returned as Lambda function errors, with `errorType` set to one of:
+
+- `MissingDaacError` - the payload has no `daac` string.
+- `UnknownDaacError` - the DAAC is unknown or not configured for this cache.
+- `CredentialsUnavailableError` - no unexpired credentials are stored for the DAAC (the rotator
+  has not stored them yet, or the account is not authorized for the DAAC).
+
+The broker keeps credentials in memory until 5 minutes before they expire, then re-reads SSM.
+
+```python
+import json
+
+import boto3
+
+lambda_client = boto3.client("lambda")
+
+
+def fetch_credentials(daac: str) -> dict[str, str]:
+    response = lambda_client.invoke(
+        FunctionName="<broker function name or ARN>",
+        Payload=json.dumps({"daac": daac}),
+    )
+    payload = json.loads(response["Payload"].read())
+    if "FunctionError" in response:
+        raise RuntimeError(f"{payload['errorType']}: {payload['errorMessage']}")
+    return payload["credentials"]
+```
+
+Libraries that refresh credentials through a callable can call the broker directly. For example,
+an [obstore](https://developmentseed.org/obstore/) credential provider:
+
+```python
+from datetime import datetime
+
+from obstore.store import S3Store
+
+
+class BrokerCredentialProvider:
+    def __init__(self, daac: str) -> None:
+        self.daac = daac
+
+    def __call__(self):
+        credentials = fetch_credentials(self.daac)
+        return {
+            "access_key_id": credentials["ACCESS_KEY_ID"],
+            "secret_access_key": credentials["SECRET_ACCESS_KEY"],
+            "token": credentials["SESSION_TOKEN"],
+            "expires_at": datetime.fromisoformat(credentials["EXPIRATION"]),
+        }
+
+
+store = S3Store(
+    "lp-prod-protected",
+    region="us-west-2",
+    credential_provider=BrokerCredentialProvider("LPDAAC"),
+)
+```
+
+### Reading the parameters directly
+
+Remember to request decryption (e.g. `WithDecryption=True`). Common patterns:
+
+- **AWS Batch / ECS** - reference `parameter_name("<DAAC>")` as a secret in the job/task
+  definition; it is injected as an environment variable when the task starts. This suits jobs
+  that finish within the credential lifetime; longer jobs refresh through the broker.
+- **Lambda** - retrieve the parameter during [static initialization](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#static-initialization)
+  so it is fetched once per container, not per invocation. AWS also provides a
+  [Parameters and Secrets extension layer](https://docs.aws.amazon.com/systems-manager/latest/userguide/ps-integration-lambda-extensions.html)
+  that handles caching automatically.
 
 #### High throughput
 
 By default Parameter Store throughput for `GetParameter` is limited to 40 TPS per account and
-region, shared across all parameters. If many consumers read the credentials concurrently
+region, shared across all parameters. If many consumers read the parameters concurrently
 (e.g., a large burst of Batch jobs or Lambda cold starts), you can enable high throughput to
 raise the limit (up to 10,000 TPS). This is an **account/region wide** setting that bills every
-Parameter Store API call ($0.05 per 10,000 calls), so this construct does not manage it. Caching
-the credentials in consumers (see below) is usually enough to stay within the default limit.
-To enable it manually:
+Parameter Store API call ($0.05 per 10,000 calls), so this construct does not manage it. Using
+the broker, or caching the credentials in consumers, is usually enough to stay within the
+default limit. To enable it manually:
 
 ```bash
 aws ssm update-service-setting \
@@ -99,48 +186,50 @@ aws ssm update-service-setting \
 See the [AWS documentation](https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-store-throughput.html)
 for details.
 
-The system deployed by this construct:
+### Architecture
 
 ```mermaid
 sequenceDiagram
     box Grey EDL Credential Cache
     participant EDL
-    participant CredRot
+    participant Rotator
     participant SSM
+    participant Broker
     end
 
     box Blue User Application
     participant App
+    participant Batch as ECS/Batch
     participant Bucket as DAAC Bucket
     end
 
     loop Every 30 Minutes
-        CredRot->>EDL: Request S3 credentials
-        EDL->>CredRot: Return credentials
-        CredRot->>SSM: Store credentials
+        Rotator->>EDL: Log in, request S3 credentials per DAAC
+        EDL->>Rotator: Return credentials
+        Rotator->>SSM: Store credentials per DAAC
     end
 
-    App->>SSM: Read parameter
-    SSM->>App: Return credentials
+    App->>Broker: Invoke with {"daac": "LPDAAC"}
+    Broker->>SSM: Read parameter (when not cached)
+    Broker->>App: Return credentials
+    Batch->>SSM: Read parameter at task start
     App->>Bucket: Fetch data using direct S3 access
 ```
 
-Once credentials are stored in Parameter Store they can be retrieved in several ways (remember
-to request decryption, e.g. `WithDecryption=True`). Common patterns:
+### Upgrading
 
-- **Lambda** — retrieve the parameter during [static initialization](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#static-initialization)
-  so it is fetched once per container, not per invocation. AWS also provides a
-  [Parameters and Secrets extension layer](https://docs.aws.amazon.com/systems-manager/latest/userguide/ps-integration-lambda-extensions.html)
-  that handles caching automatically.
-- **AWS Batch / ECS** — reference the parameter as a secret in the job/task definition; it is
-  injected as an environment variable.
-- **Long-lived processes** — use a singleton that fetches, caches, and refreshes the parameter before expiry.
+The construct does not read or write a `<prefix>/edl-s3-credentials` parameter. If one exists in
+your account, it can be deleted:
+
+```bash
+aws ssm delete-parameter --name "/<stack name>/<construct id>/edl-s3-credentials"
+```
 
 ## Development
 
 ### Requirements
 
-- Python>=3.10
+- Python>=3.12
 - Docker
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - aws-cli
@@ -160,7 +249,7 @@ $ pre-commit install
 
 ## Linting, formatting, and type checks
 
-This project uses `ruff` for lint/formatting and `mypy` for type checks,
+This project uses `ruff` for lint/formatting and `ty` for type checks,
 
 ```
 $ scripts/format
@@ -170,7 +259,7 @@ $ scripts/typecheck
 
 ## Tests
 
-To run unit test for the credential rotation Lambda function,
+To run the unit tests,
 
 ```
 scripts/test
