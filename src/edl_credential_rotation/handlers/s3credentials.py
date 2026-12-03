@@ -1,77 +1,85 @@
-"""Earthdata Login Credential Rotator
+"""Earthdata Login S3 credential rotator
 
-This Lambda function is responsible for storing fresh S3 credentials in
-SSM Parameter Store for other pipeline actors to access.
+This Lambda function logs in to Earthdata Login and stores fresh S3
+credentials for each configured DAAC in SSM Parameter Store, one parameter per
+DAAC, for other pipeline actors to access.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
-from typing import TYPE_CHECKING, TypedDict
-from urllib.parse import urlparse
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
 
 import boto3
-import requests
+import earthaccess_auth
+from earthaccess_auth import S3CredentialsRequestFailure
 
 if TYPE_CHECKING:
     from aws_lambda_typing.context import Context
-    from aws_lambda_typing.events import CloudWatchEventsMessageEvent
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+EDL_ENV_VARS = ("EARTHDATA_USERNAME", "EARTHDATA_PASSWORD", "EARTHDATA_TOKEN")
+AUTHORIZATION_STATUS_CODES = (401, 403)
 
 
-EDL_AUTH_HOST = "urs.earthdata.nasa.gov"
+class RotationError(Exception):
+    """Credentials for one or more DAACs could not be rotated"""
 
 
-class S3Credentials(TypedDict):
-    """AWS credentials permitting direct S3 access"""
-
-    secret_access_key: str
-    access_key_id: str
-    session_token: str
-    expiration: str
-
-
-def fetch_s3_credentials(
-    s3credentials_url: str, username: str, password: str
-) -> S3Credentials:
-    """Fetch S3 credentials from a DAAC /s3credentials endpoint"""
-    with requests.Session() as session:
-        with session.get(s3credentials_url, allow_redirects=False) as r:
-            r.raise_for_status()
-            location = r.headers["location"]
-
-        # We were redirected, so we must use basic auth credentials with the
-        # redirect location.  If the host of the redirect is the same host we have
-        # creds for, pass them along.
-
-        redirect_host = str(urlparse(location).hostname)
-        auth = (username, password) if redirect_host == EDL_AUTH_HOST else None
-
-        with session.get(location, auth=auth) as r:
-            r.raise_for_status()
-
-            try:
-                s3_credentials = r.json()
-            except json.JSONDecodeError:
-                # Content is not JSON; basic auth creds are invalid or not supplied
-                r.status_code = 401
-                r.reason = "Unauthorized"
-                r.raise_for_status()
-
-    return S3Credentials(
-        secret_access_key=s3_credentials["secretAccessKey"],
-        access_key_id=s3_credentials["accessKeyId"],
-        session_token=s3_credentials["sessionToken"],
-        expiration=s3_credentials["expiration"],
-    )
+@contextmanager
+def _edl_environment(username: str, password: str) -> Iterator[None]:
+    previous = {name: os.environ.get(name) for name in EDL_ENV_VARS}
+    try:
+        os.environ.pop("EARTHDATA_TOKEN", None)
+        os.environ["EARTHDATA_USERNAME"] = username
+        os.environ["EARTHDATA_PASSWORD"] = password
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
-def edl_s3credential_rotator(
-    daac_s3credentials_url: str,
+def login_edl(username: str, password: str) -> earthaccess_auth.Auth:
+    """Log in to Earthdata Login with a username and password"""
+    # earthaccess-auth reads username/password only from the environment or netrc
+    with _edl_environment(username, password):
+        return earthaccess_auth.login(strategy="environment")
+
+
+def normalize_expiration(value: str) -> str:
+    """Return an ISO 8601 timestamp with UTC offset, assuming UTC if naive"""
+    expiration = datetime.fromisoformat(value)
+    if expiration.tzinfo is None:
+        expiration = expiration.replace(tzinfo=timezone.utc)
+    return expiration.isoformat()
+
+
+def to_parameter_value(creds: Mapping[str, str]) -> dict[str, str]:
+    """Convert DAAC /s3credentials response to the stored parameter format"""
+    return {
+        "ACCESS_KEY_ID": creds["accessKeyId"],
+        "SECRET_ACCESS_KEY": creds["secretAccessKey"],
+        "SESSION_TOKEN": creds["sessionToken"],
+        "EXPIRATION": normalize_expiration(creds["expiration"]),
+    }
+
+
+def rotate(
+    daacs: Sequence[str],
     user_pass_parameter_name: str,
-    s3_credentials_parameter_name: str,
+    s3_credentials_parameter_prefix: str,
 ) -> None:
-    """Fetch user/pass credentials, call EDL to get S3 credentials, and persist"""
+    """Log in to EDL and store fresh S3 credentials for each DAAC"""
     ssm = boto3.client("ssm")
 
     username_password = json.loads(
@@ -80,34 +88,50 @@ def edl_s3credential_rotator(
             WithDecryption=True,
         )["Parameter"]["Value"]
     )
-    username = username_password["USERNAME"]
-    password = username_password["PASSWORD"]
+    auth = login_edl(username_password["USERNAME"], username_password["PASSWORD"])
 
-    s3_credentials = fetch_s3_credentials(daac_s3credentials_url, username, password)
+    failed: list[str] = []
+    for daac in daacs:
+        try:
+            creds = auth.get_s3_credentials(daac=daac)
+            ssm.put_parameter(
+                Name=f"{s3_credentials_parameter_prefix}/{daac}",
+                Description=(
+                    f"Earthdata credentials permitting direct AWS S3 access to {daac}."
+                ),
+                Value=json.dumps(to_parameter_value(creds)),
+                Type="SecureString",
+                Overwrite=True,
+                # Session tokens can push the value past the 4KB Standard tier limit
+                Tier="Intelligent-Tiering",
+            )
+        except S3CredentialsRequestFailure as err:
+            if err.status_code in AUTHORIZATION_STATUS_CODES:
+                logger.warning(
+                    "%s rejected the S3 credentials request (HTTP %s). Accept the "
+                    "%s EULA and authorize its application for this Earthdata "
+                    "Login account. %s",
+                    daac,
+                    err.status_code,
+                    daac,
+                    err,
+                )
+                continue
+            logger.exception("Failed to rotate S3 credentials for %s", daac)
+            failed.append(daac)
+        except Exception:
+            logger.exception("Failed to rotate S3 credentials for %s", daac)
+            failed.append(daac)
+        else:
+            logger.info("Rotated S3 credentials for %s", daac)
 
-    ssm.put_parameter(
-        Name=s3_credentials_parameter_name,
-        Description="Earthdata credentials permitting direct AWS S3 access.",
-        Value=json.dumps(
-            {
-                "SECRET_ACCESS_KEY": s3_credentials["secret_access_key"],
-                "ACCESS_KEY_ID": s3_credentials["access_key_id"],
-                "SESSION_TOKEN": s3_credentials["session_token"],
-                "EXPIRATION": s3_credentials["expiration"],
-            }
-        ),
-        Type="SecureString",
-        Overwrite=True,
-        # Session tokens can push the value past the 4KB Standard tier limit
-        Tier="Intelligent-Tiering",
-    )
+    if failed:
+        raise RotationError(f"Failed to rotate S3 credentials for: {', '.join(failed)}")
 
 
-def handler(event: CloudWatchEventsMessageEvent, context: Context) -> None:
-    daac_credentials_url = os.environ["DAAC_S3CREDENTIALS_URL"]
-    user_pass_parameter_name = os.environ["USER_PASS_PARAMETER_NAME"]
-    s3_credentials_parameter_name = os.environ["S3_CREDENTIALS_PARAMETER_NAME"]
-
-    edl_s3credential_rotator(
-        daac_credentials_url, user_pass_parameter_name, s3_credentials_parameter_name
+def handler(event: Mapping[str, Any], context: Context) -> None:
+    rotate(
+        daacs=os.environ["DAACS"].split(","),
+        user_pass_parameter_name=os.environ["USER_PASS_PARAMETER_NAME"],
+        s3_credentials_parameter_prefix=os.environ["S3_CREDENTIALS_PARAMETER_PREFIX"],
     )
