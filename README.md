@@ -162,10 +162,9 @@ Remember to request decryption (e.g. `WithDecryption=True`). Common patterns:
 - **AWS Batch / ECS** - reference `parameter_name("<DAAC>")` as a secret in the job/task
   definition; it is injected as an environment variable when the task starts. This suits jobs
   that finish within the credential lifetime; longer jobs refresh through the broker.
-- **Lambda** - retrieve the parameter during [static initialization](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#static-initialization)
-  so it is fetched once per container, not per invocation. AWS also provides a
-  [Parameters and Secrets extension layer](https://docs.aws.amazon.com/systems-manager/latest/userguide/ps-integration-lambda-extensions.html)
-  that handles caching automatically.
+- **Lambda** - invoke the broker. Lambda execution environments can outlive the 1-hour
+  credential lifetime, so a function that reads the parameter itself re-reads it before
+  `EXPIRATION`.
 
 #### High throughput
 

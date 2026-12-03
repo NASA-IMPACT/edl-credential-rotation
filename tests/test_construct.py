@@ -202,3 +202,28 @@ def test_architecture_applied() -> None:
     stack, cache = make(architecture=Architecture.ARM_64)
     for function in (cache.s3_credentials_rotator, cache.s3_credentials_broker):
         assert function_props(stack, function)["Architectures"] == ["arm64"]
+
+
+def test_default_prefix_synths() -> None:
+    stack = Stack(App(), "TestStack")
+    cache = EarthdataCredentialCache(stack, "Cache", daacs=["LPDAAC"])
+    Template.from_stack(stack)
+    assert cache.parameter_name("LPDAAC") == "/TestStack/Cache/s3-credentials/LPDAAC"
+
+
+def test_nested_stack_synths() -> None:
+    from aws_cdk import NestedStack
+
+    parent = Stack(App(), "Parent")
+    nested = NestedStack(parent, "Nested")
+    EarthdataCredentialCache(nested, "Cache", daacs=["LPDAAC"])
+    Template.from_stack(nested)
+
+
+def test_token_parameter_prefix_synths() -> None:
+    from aws_cdk import CfnParameter
+
+    stack = Stack(App(), "TestStack")
+    prefix = CfnParameter(stack, "Prefix", default="/edl").value_as_string
+    EarthdataCredentialCache(stack, "Cache", daacs=["LPDAAC"], parameter_prefix=prefix)
+    Template.from_stack(stack)

@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from importlib.metadata import version
 from pathlib import Path
 
-from aws_cdk import Duration, Stack
+from aws_cdk import Duration, Stack, Token
 from aws_cdk.aws_iam import IGrantable
 from aws_cdk.aws_ssm import IStringParameter, StringParameter
 from aws_cdk.aws_logs import RetentionDays
@@ -111,11 +111,12 @@ class EarthdataCredentialCache(Construct):
         stack = Stack.of(self)
         if parameter_prefix is None:
             parameter_prefix = f"/{stack.stack_name}/{id}"
-        elif not parameter_prefix.startswith("/"):
-            raise ValueError(
-                f"parameter_prefix must start with '/', got {parameter_prefix}"
-            )
-        parameter_prefix = parameter_prefix.rstrip("/")
+        elif not Token.is_unresolved(parameter_prefix):
+            if not parameter_prefix.startswith("/"):
+                raise ValueError(
+                    f"parameter_prefix must start with '/', got {parameter_prefix}"
+                )
+            parameter_prefix = parameter_prefix.rstrip("/")
         self._s3_credentials_parameter_prefix = f"{parameter_prefix}/s3-credentials"
 
         # NB: user must create and populate this parameter manually
@@ -124,6 +125,7 @@ class EarthdataCredentialCache(Construct):
                 self,
                 "EdlUserAccountCredentials",
                 parameter_name=f"{parameter_prefix}/edl-user-account-credentials",
+                simple_name=False,
             )
         )
 
@@ -132,6 +134,7 @@ class EarthdataCredentialCache(Construct):
                 self,
                 f"S3Credentials{daac}",
                 parameter_name=f"{self._s3_credentials_parameter_prefix}/{daac}",
+                simple_name=False,
             )
             for daac in self.daacs
         }

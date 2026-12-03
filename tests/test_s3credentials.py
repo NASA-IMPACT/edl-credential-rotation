@@ -204,3 +204,18 @@ def test_login_edl_ignores_token_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert os.environ["EARTHDATA_TOKEN"] == "stale"
     assert "EARTHDATA_USERNAME" not in os.environ
     assert "EARTHDATA_PASSWORD" not in os.environ
+
+
+def test_rotate_401_is_error(ssm: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_auth(
+        monkeypatch,
+        {
+            "LPDAAC": S3CredentialsRequestFailure("invalid", status_code=401),
+            "PODAAC": CREDS,
+        },
+    )
+
+    with pytest.raises(RotationError, match="LPDAAC"):
+        rotate(["LPDAAC", "PODAAC"], USER_PASS, PREFIX)
+
+    assert stored_value(ssm, "PODAAC") == STORED

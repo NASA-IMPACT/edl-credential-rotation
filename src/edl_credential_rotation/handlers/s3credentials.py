@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 EDL_ENV_VARS = ("EARTHDATA_USERNAME", "EARTHDATA_PASSWORD", "EARTHDATA_TOKEN")
-AUTHORIZATION_STATUS_CODES = (401, 403)
+EULA_STATUS_CODE = 403
 
 
 class RotationError(Exception):
@@ -106,7 +106,7 @@ def rotate(
                 Tier="Intelligent-Tiering",
             )
         except S3CredentialsRequestFailure as err:
-            if err.status_code in AUTHORIZATION_STATUS_CODES:
+            if err.status_code == EULA_STATUS_CODE:
                 logger.warning(
                     "%s rejected the S3 credentials request (HTTP %s). Accept the "
                     "%s EULA and authorize its application for this Earthdata "
